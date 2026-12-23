@@ -12,10 +12,12 @@ from typing import Any
 
 from i3_pairs import (
     I3Socket,
+    MSG_GET_OUTPUTS,
     MSG_GET_TREE,
     MSG_RUN_COMMAND,
     MSG_SUBSCRIBE,
     load_pair_config,
+    single_monitor_side,
 )
 
 
@@ -35,12 +37,16 @@ def quote_ws(name: str) -> str:
 
 def main() -> int:
     cfg = load_pair_config()
-    ff_ws = cfg.pairs[1]["bottom"]
-    chrome_ws = cfg.pairs[3]["bottom"]
 
     cmd_sock = I3Socket()
     sub_sock = I3Socket(cmd_sock.path)
     try:
+        outputs = cmd_sock.request(MSG_GET_OUTPUTS)
+        single = single_monitor_side(outputs, cfg)
+        initial_side = single[2] if single is not None else "bottom"
+        ff_ws = cfg.pairs[1][initial_side]
+        chrome_ws = cfg.pairs[3][initial_side]
+
         # Subscribe BEFORE spawning browsers so fast window maps cannot race past us
         sub_sock.request(MSG_SUBSCRIBE, json.dumps(["window"]))
 

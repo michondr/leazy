@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from typing import Any
 
 from i3_pairs import (
@@ -16,10 +17,23 @@ from i3_pairs import (
     MSG_RUN_COMMAND,
     MSG_SUBSCRIBE,
     PairConfig,
+    coalesce_single_monitor_command,
     compute_switch_command,
     extract_ws_focus_origin,
     load_pair_config,
+    single_monitor_side,
 )
+
+
+def pick_bar_output(outputs: list[dict[str, Any]], cfg: PairConfig) -> str:
+    active = [o for o in outputs if o.get("active")]
+    for o in active:
+        if o.get("primary") and o.get("name"):
+            return str(o["name"])
+    active_names = [str(o["name"]) for o in active if o.get("name")]
+    if cfg.top_out in active_names:
+        return cfg.top_out
+    return active_names[0] if active_names else cfg.top_out
 
 
 def build_buttons(
@@ -27,12 +41,7 @@ def build_buttons(
     outputs: list[dict[str, Any]],
     cfg: PairConfig,
 ) -> list[dict[str, Any]]:
-    active_outs = [o.get("name") for o in outputs if o.get("active")]
-    bar_out = (
-        cfg.top_out
-        if cfg.top_out in active_outs
-        else (active_outs[0] if active_outs else cfg.top_out)
-    )
+    bar_out = pick_bar_output(outputs, cfg)
 
     by_pair: dict[int, list[dict[str, Any]]] = {}
     extras: list[dict[str, Any]] = []
@@ -84,6 +93,27 @@ def emit_snapshot(cmd_sock: I3Socket, cfg: PairConfig) -> None:
     print(json.dumps(build_buttons(workspaces, outputs, cfg), ensure_ascii=False), flush=True)
 
 
+def maybe_coalesce_single_monitor(
+    cmd_sock: I3Socket,
+    cfg: PairConfig,
+    last_guard: dict[str, Any],
+) -> bool:
+    outputs = cmd_sock.request(MSG_GET_OUTPUTS)
+    if single_monitor_side(outputs, cfg) is None:
+        return False
+    tree = cmd_sock.request(MSG_GET_TREE)
+    cmd, moved_ids = coalesce_single_monitor_command(tree, outputs, cfg)
+    if not cmd:
+        return False
+    now = time.monotonic()
+    if moved_ids and moved_ids == last_guard.get("ids") and now - last_guard.get("ts", 0.0) < 1.0:
+        return False
+    last_guard["ids"] = moved_ids
+    last_guard["ts"] = now
+    cmd_sock.request(MSG_RUN_COMMAND, cmd)
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Unified workspace_command for i3bar")
     parser.add_argument("--once", action="store_true", help="Print one JSON snapshot and exit")
@@ -100,14 +130,28 @@ def main() -> int:
             cmd_sock.close()
 
     sub_sock = I3Socket(cmd_sock.path)
+    last_guard: dict[str, Any] = {"ids": (), "ts": 0.0}
     try:
-        sub_sock.request(MSG_SUBSCRIBE, json.dumps(["workspace", "output"]))
+        sub_sock.request(MSG_SUBSCRIBE, json.dumps(["workspace", "output", "window"]))
+        maybe_coalesce_single_monitor(cmd_sock, cfg, last_guard)
         emit_snapshot(cmd_sock, cfg)
 
         while True:
             msg_type, event = sub_sock.recv()
-            # Event type 0 (0x80000000) == workspace event
-            if (msg_type & 0x7FFFFFFF) == 0 and event.get("change") == "focus":
+            ev_kind = msg_type & 0x7FFFFFFF
+
+            # Event type 3 == window event: ignore high-frequency title/focus changes
+            if ev_kind == 3:
+                change = event.get("change")
+                if change in ("new", "move"):
+                    if maybe_coalesce_single_monitor(cmd_sock, cfg, last_guard):
+                        emit_snapshot(cmd_sock, cfg)
+                elif change == "urgent":
+                    emit_snapshot(cmd_sock, cfg)
+                continue
+
+            # Event type 0 == workspace event
+            if ev_kind == 0 and event.get("change") == "focus":
                 cur = event.get("current") or {}
                 cur_name = cur.get("name", "")
                 # Left-clicking a unified bar button creates/focuses its synthetic label;
@@ -133,6 +177,11 @@ def main() -> int:
                     )
                     if cmd:
                         cmd_sock.request(MSG_RUN_COMMAND, cmd)
+                else:
+                    maybe_coalesce_single_monitor(cmd_sock, cfg, last_guard)
+            elif ev_kind == 1:
+                # Output hotplug/unplug event
+                maybe_coalesce_single_monitor(cmd_sock, cfg, last_guard)
 
             emit_snapshot(cmd_sock, cfg)
     except (EOFError, BrokenPipeError, KeyboardInterrupt):

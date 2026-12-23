@@ -18,6 +18,7 @@ case "$dir" in
 esac
 
 conf="${I3_WORKSPACES_CONF:-$HOME/.config/i3/configs/00-workspaces.conf}"
+[ "$(i3-msg -t get_outputs | jq '[.[] | select(.active)] | length')" -lt 2 ] && exit 0
 ws=$(i3-msg -t get_workspaces | jq -r '.[] | select(.focused) | .name')
 
 # "3: <icon> top" -> number 3, side top

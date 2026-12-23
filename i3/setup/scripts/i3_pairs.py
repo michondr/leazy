@@ -394,6 +394,82 @@ def _quote_ws(name: str) -> str:
     return f'"{escaped}"'
 
 
+def single_monitor_side(
+    outputs: list[dict[str, Any]], cfg: PairConfig
+) -> tuple[str, dict[str, Any], str] | None:
+    """When exactly 1 monitor is active, return (output_name, output_obj, canonical_side)."""
+    active = [o for o in outputs if o.get("active")]
+    if len(active) != 1:
+        return None
+    sole = active[0]
+    out_name = sole.get("name", "")
+    keep_side = "bottom" if out_name == cfg.lower_out else "top"
+    return out_name, sole, keep_side
+
+
+def workspace_window_con_ids(ws_node: dict[str, Any] | None) -> list[int]:
+    """Collect all leaf X11 window container IDs (tiled and floating) on ws_node."""
+    if ws_node is None:
+        return []
+    out: list[int] = []
+
+    def walk(node: dict[str, Any]) -> None:
+        if node.get("window") is not None and node.get("id") is not None:
+            out.append(int(node["id"]))
+            return
+        for child in (node.get("nodes") or []) + (node.get("floating_nodes") or []):
+            walk(child)
+
+    walk(ws_node)
+    return out
+
+
+def coalesce_single_monitor_moves(
+    tree: dict[str, Any],
+    outputs: list[dict[str, Any]],
+    cfg: PairConfig,
+) -> tuple[list[str], tuple[int, ...], str | None]:
+    """Build i3 move commands merging stray pair members onto one workspace per number in 1-monitor mode."""
+    single = single_monitor_side(outputs, cfg)
+    if single is None:
+        return [], (), None
+
+    _, sole_out, keep_side = single
+    stray_side = "bottom" if keep_side == "top" else "top"
+    cur_ws = sole_out.get("current_workspace", "")
+
+    move_cmds: list[str] = []
+    moved_ids: list[int] = []
+    redirect_ws: str | None = None
+
+    for num in sorted(cfg.pairs):
+        keep_ws = cfg.pairs[num][keep_side]
+        stray_ws = cfg.pairs[num][stray_side]
+        cids = workspace_window_con_ids(find_workspace_node(tree, stray_ws))
+        for cid in cids:
+            move_cmds.append(f"[con_id={cid}] move container to workspace {_quote_ws(keep_ws)}")
+            moved_ids.append(cid)
+        if cur_ws == stray_ws:
+            redirect_ws = keep_ws
+
+    return move_cmds, tuple(moved_ids), redirect_ws
+
+
+def coalesce_single_monitor_command(
+    tree: dict[str, Any],
+    outputs: list[dict[str, Any]],
+    cfg: PairConfig,
+) -> tuple[str | None, tuple[int, ...]]:
+    """Return atomic i3 command + moved con_ids to coalesce stray pair workspaces when on 1 monitor."""
+    move_cmds, moved_ids, redirect_ws = coalesce_single_monitor_moves(tree, outputs, cfg)
+    parts = list(move_cmds)
+    if redirect_ws is not None:
+        parts.append(f"workspace {_quote_ws(redirect_ws)}")
+    if not parts:
+        return None, ()
+    return "; ".join(parts), moved_ids
+
+
 def compute_switch_command(
     tree: dict[str, Any],
     workspaces: list[dict[str, Any]],
@@ -434,28 +510,30 @@ def compute_switch_command(
     top_ws = cfg.pairs[target_num]["top"]
     bot_ws = cfg.pairs[target_num]["bottom"]
 
+    # Single-monitor mode: merge stray top/bottom siblings onto one workspace per number
+    single = single_monitor_side(outputs, cfg)
+    if single is not None:
+        _, sole_out, keep_side = single
+        stray_side = "bottom" if keep_side == "top" else "top"
+        keep_ws = cfg.pairs[target_num][keep_side]
+        stray_ws = cfg.pairs[target_num][stray_side]
+
+        move_cmds, _, _ = coalesce_single_monitor_moves(tree, outputs, cfg)
+        if sole_out.get("current_workspace") == keep_ws:
+            return "; ".join(move_cmds) if move_cmds else None
+
+        stray_had_windows = bool(workspace_window_con_ids(find_workspace_node(tree, stray_ws)))
+        leaf_id = (
+            None
+            if stray_had_windows
+            else pick_spatial_leaf(find_workspace_node(tree, keep_ws), rx, ry)
+        )
+        parts = list(move_cmds) + [f"workspace {_quote_ws(keep_ws)}"]
+        if leaf_id is not None:
+            parts.append(f"[con_id={leaf_id}] focus")
+        return "; ".join(parts)
+
     active_outs = {o.get("name"): o for o in outputs if o.get("active")}
-    top_active = cfg.top_out in active_outs
-    low_active = cfg.lower_out in active_outs
-
-    # Single-monitor fallback if one display is disabled
-    if top_active and not low_active:
-        if active_outs[cfg.top_out].get("current_workspace") == top_ws:
-            return None
-        leaf_id = pick_spatial_leaf(find_workspace_node(tree, top_ws), rx, ry)
-        cmd = f"workspace {_quote_ws(top_ws)}"
-        if leaf_id is not None:
-            cmd += f"; [con_id={leaf_id}] focus"
-        return cmd
-
-    if low_active and not top_active:
-        if active_outs[cfg.lower_out].get("current_workspace") == bot_ws:
-            return None
-        leaf_id = pick_spatial_leaf(find_workspace_node(tree, bot_ws), rx, ry)
-        cmd = f"workspace {_quote_ws(bot_ws)}"
-        if leaf_id is not None:
-            cmd += f"; [con_id={leaf_id}] focus"
-        return cmd
 
     # Dual-monitor active: skip only if BOTH screens already display this exact pair
     if (
